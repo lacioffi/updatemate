@@ -1,5 +1,7 @@
 import json
 import os
+import re
+
 import requests
 
 
@@ -59,6 +61,76 @@ def _version_label(v: dict) -> str:
         or fp.get("FileVersion")
         or ""
     )
+
+
+#: Strict SemVer 2.0.0 grammar: MAJOR.MINOR.PATCH, optional -prerelease,
+#: optional +build. https://semver.org/#semantic-versioning-specification-semver
+#: A leading "v" (e.g. "v1.2.3") is tolerated -- not part of the spec's
+#: own grammar, but a near-universal convention it explicitly allows for.
+_SEMVER_RE = re.compile(
+    r"^v?"
+    r"(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    r"(?:-(?P<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+
+
+def _semver_identifier_key(identifier: str) -> tuple:
+    """Precedence key for a single dot-separated pre-release identifier,
+    per SemVer 2.0.0 rule 11: identifiers consisting only of digits are
+    compared numerically, identifiers with any letters are compared as
+    ASCII strings, and a purely-numeric identifier always has *lower*
+    precedence than an alphanumeric one, regardless of value. Tagging
+    numeric with 0 and alphanumeric with 1 in the first tuple slot gets
+    all three rules from a plain tuple comparison."""
+    return (0, int(identifier)) if identifier.isdigit() else (1, identifier)
+
+
+def _version_sort_key(version_string: str) -> tuple:
+    """SemVer 2.0.0 precedence key (https://semver.org/#spec-item-11) for
+    a declared version string. Major/minor/patch compare numerically; a
+    version WITH a pre-release always has lower precedence than the same
+    major.minor.patch WITHOUT one; pre-release identifiers compare
+    left-to-right via `_semver_identifier_key`, where Python's normal
+    tuple comparison already gives a longer identifier list higher
+    precedence than a shorter one that's a prefix of it, exactly as the
+    spec requires; build metadata is parsed but never affects precedence
+    (also per spec). All five return slots are present on every path so
+    any two keys this function produces remain safely comparable.
+
+    The version strings this module actually compares -- Windows
+    FileVersion/ProductVersion strings such as "10.0.19041.1234" or
+    Microsoft's own documented example "5.00.RC2" -- are *not* valid
+    strict SemVer (four dotted components, or a non-numeric suffix with
+    no leading "-"; Windows enforces no format on these strings at all).
+    Rather than rejecting that input, a string that doesn't match the
+    strict grammar is coerced into the same major/minor/pre-release
+    shape: the first two numeric components become major/minor (0 if
+    missing), and everything after that -- further numeric components
+    *and* any trailing non-numeric text alike -- is folded into the
+    pre-release identifier list, so e.g. a fourth Windows build number
+    still participates in ordering (as a numeric identifier, correctly
+    comparing 2 < 11) instead of being silently dropped.
+
+    Empty or otherwise unparseable input sorts lower than anything with
+    even a coerced major/minor, so an unparsed version can never win a
+    "this is newer" comparison by accident."""
+    if not version_string:
+        return (-1, 0, 0, False, ())
+
+    match = _SEMVER_RE.match(version_string.strip())
+    if match:
+        prerelease = match["prerelease"]
+        ids = tuple(_semver_identifier_key(p) for p in prerelease.split(".")) if prerelease else ()
+        return (int(match["major"]), int(match["minor"]), int(match["patch"]), not prerelease, ids)
+
+    # Not strict SemVer shape -- coerce, per the docstring above, rather
+    # than treat an ordinary Windows version string as incomparable.
+    tokens = re.findall(r"[0-9]+|[A-Za-z]+", version_string)
+    major = int(tokens.pop(0)) if tokens and tokens[0].isdigit() else 0
+    minor = int(tokens.pop(0)) if tokens and tokens[0].isdigit() else 0
+    ids = tuple(_semver_identifier_key(t) for t in tokens)
+    return (major, minor, 0, not ids, ids)
 
 
 def check_rare_version(versions: list, version_id: str, review_counts: dict) -> tuple[str, str]:
@@ -205,7 +277,19 @@ def check_version_duplicate(versions: list, version_id: str, review_counts: dict
 
 
 def check_freeze_replay_attack(reviews, versions: list, current_file_version: str) -> tuple[str, str]:
-    """Detects if user is stuck on older version with bad review while newer versions exist."""
+    """Detects if user is stuck on older version with bad review while newer versions exist.
+
+    "Newer" is decided by `_version_sort_key` on each entry's declared
+    version string (`_version_label`, the same extraction
+    check_version_duplicate uses: StringFileInfo.ProductVersion, falling
+    back to StringFileInfo.FileVersion, falling back to a flat
+    file_properties.FileVersion for callers -- like this module's own
+    evaluation harness -- that construct version entries without the
+    StringFileInfo nesting the real server returns), not a plain string
+    comparison: see _version_sort_key's docstring for why "9" > "10"
+    under plain string comparison would otherwise make this silently
+    wrong. `current_file_version` is compared as a bare version string,
+    not a ledger entry, so it's run through _version_sort_key directly."""
     if not versions or not reviews or not current_file_version or type(reviews) != list:
         return "UNKNOWN", "Insufficient data for freeze attack check"
 
@@ -218,16 +302,16 @@ def check_freeze_replay_attack(reviews, versions: list, current_file_version: st
     if not has_bad_review:
         return "OK", "No bad reviews for current version. You don't seem to be stuck on an older version with known issues."
 
+    current_key = _version_sort_key(current_file_version)
     has_newer_version = False
     for version in versions:
-        try:
-            v = json.loads(version) if isinstance(version, str) else version
-            version_file_version = v.get("file_properties", {}).get("FileVersion", "") or ""
-            if version_file_version and version_file_version > current_file_version:
-                has_newer_version = True
-                break
-        except:
+        v = _parse_entry(version)
+        if not v:
             continue
+        candidate_label = _version_label(v)
+        if candidate_label and _version_sort_key(candidate_label) > current_key:
+            has_newer_version = True
+            break
 
     if has_newer_version:
         return "BAD", f"Current version {current_file_version} has bad review(s) while newer versions exist. You may be stuck on an older version with known issues. Please check with the software vendor."
