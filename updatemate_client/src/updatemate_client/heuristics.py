@@ -157,10 +157,15 @@ def check_rare_version(versions: list, version_id: str, review_counts: dict) -> 
     precisely because "nobody's reviewed it yet" and "this was pushed to
     a targeted few on purpose" look identical from review counts alone.
 
-    Returns UNKNOWN when there's no predecessor to compare against (this
-    is the first known version of the software, or isn't found at all),
-    or when the predecessor itself has zero recorded reviews (nothing to
-    compute a ratio against)."""
+    Returns UNKNOWN when there's no predecessor to compare against at all
+    (no known versions for this software, or this is the first known
+    version), or when the predecessor itself has zero recorded reviews
+    (nothing to compute a ratio against). A version that isn't found among
+    `versions` is NOT treated as "nothing to compare" -- it's compared
+    against the most recently known version of the same software with an
+    implicit review count of 0, since a version nobody has even logged is
+    the most extreme case of "deliberately kept away from most of the
+    user base," not a reason to abstain."""
     if not versions or not version_id or type(versions) != list:
         return "UNKNOWN", "Insufficient data for rare-version check"
 
@@ -172,19 +177,28 @@ def check_rare_version(versions: list, version_id: str, review_counts: dict) -> 
             break
 
     if index is None:
-        return "UNKNOWN", "Version not found among known versions; cannot compare against its predecessor."
-
-    if index == 0:
+        # Not logged as a known version at all. Rather than abstain, treat
+        # the most recent known version of this software (the last entry,
+        # in ledger/oldest-first order) as the implicit predecessor, and
+        # the missing version's review count as 0 -- nobody can have
+        # reviewed a version that was never submitted. Previously this
+        # returned UNKNOWN here, which meant a version an attacker never
+        # even bothers to log slipped past this heuristic entirely.
+        predecessor = _parse_entry(versions[-1])
+        predecessor_id = predecessor.get("software_version_id") if predecessor else None
+        current_count = 0
+    elif index == 0:
         return "UNKNOWN", "This is the first known version of this software; there is no predecessor to compare against."
+    else:
+        predecessor = _parse_entry(versions[index - 1])
+        predecessor_id = predecessor.get("software_version_id") if predecessor else None
+        current_count = (review_counts or {}).get(version_id, 0)
 
-    predecessor = _parse_entry(versions[index - 1])
-    predecessor_id = predecessor.get("software_version_id") if predecessor else None
     predecessor_count = (review_counts or {}).get(predecessor_id, 0)
 
     if not predecessor_count:
         return "UNKNOWN", "The predecessor version has no recorded reviews yet; nothing to compare against."
 
-    current_count = (review_counts or {}).get(version_id, 0)
     ratio = current_count / predecessor_count
 
     if ratio < 0.10:
